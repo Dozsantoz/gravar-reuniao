@@ -1,0 +1,4 @@
+*.mp4
+*.m4a
+*.log
+__pycache__/
