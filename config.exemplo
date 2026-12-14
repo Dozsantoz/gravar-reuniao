@@ -1,0 +1,18 @@
+# Copie pra ~/.config/gravar-reuniao/config e ajuste. Tudo é opcional.
+# Este arquivo é lido depois das variáveis de ambiente: o que estiver aqui vale mais.
+
+# Pasta das gravações (padrão: a pasta de vídeos do sistema + /Gravações/reunioes)
+#GRAVAR_DIR="$HOME/Videos/reunioes"
+
+# Quadros por segundo da tela (reunião não precisa de mais que 30)
+#GRAVAR_FPS=30
+
+# GPU que faz o encode no wf-recorder. Em branco = detecta Intel/AMD sozinho.
+# Use o caminho REAL (/dev/dri/renderD129), não o link de /dev/dri/by-path.
+#GRAVAR_VAAPI=/dev/dri/renderD129
+
+# Saídas de som que só repetem outra (efeitos tipo EasyEffects): ignorar senão o áudio sai em dobro
+#GRAVAR_PULAR_SINKS="easyeffects_sink"
+
+# Teto do limitador do áudio mixado (0–1)
+#GRAVAR_LIMITE=0.9
