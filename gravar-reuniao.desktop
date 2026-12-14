@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Gravar Reunião
+Comment=Grava a tela + microfone + som do PC numa reunião
+Exec=@BIN@/gravar-reuniao-app
+Icon=media-record
+Terminal=false
+Categories=AudioVideo;Audio;Recorder;
