@@ -98,7 +98,7 @@ cd gravar-reuniao
 
 - **Hyprland:** o app lista os monitores e lembra a última tela escolhida. Atalho de teclado sugerido:
   `bind = SUPER SHIFT, R, exec, gravar-reuniao toggle` (grava a tela com o foco e avisa por notificação).
-- **GNOME / KDE (Wayland):** a gravação vai pelo portal do sistema, que abre o seletor de tela na hora de começar.
+- **GNOME / KDE (Wayland):** a gravação vai pelo portal do sistema, que abre o seletor de tela na hora de começar. (Meu uso diário é no Hyprland; esse caminho segue o que o gpu-screen-recorder oferece e ainda não testei numa sessão GNOME/KDE.)
 - Conferir o que ele vai usar: `gravar-reuniao config` (pasta, GPU, microfone e saídas de som).
 
 ## Da gravação à ata
