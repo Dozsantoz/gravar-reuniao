@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+# gravar-reuniao-app — interface GTK4 + libadwaita do motor gravar-reuniao.
+# Gravar → cronômetro → Finalizar → mostra onde salvou.
+# Precisa ser Adw.Application: com GTK4 puro, alguns temas deixam a janela transparente/sem fundo.
+import os
+import subprocess
+import threading
+import time
+
+import shutil
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gtk, GLib
+
+# o motor: o script ao lado deste arquivo, senão o que estiver no PATH
+_ao_lado = os.path.join(os.path.dirname(os.path.realpath(__file__)), "gravar-reuniao")
+SCRIPT = _ao_lado if os.access(_ao_lado, os.X_OK) else (shutil.which("gravar-reuniao") or _ao_lado)
+CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "gravar-reuniao")
+
+
+def _pasta():
+    # pergunta ao próprio motor (ele resolve config, GRAVAR_DIR e XDG_VIDEOS_DIR do mesmo jeito sempre)
+    try:
+        r = subprocess.run([SCRIPT, "config"], capture_output=True, text=True, timeout=10)
+        for linha in r.stdout.splitlines():
+            if linha.startswith("pasta:"):
+                return linha.split(":", 1)[1].strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return os.path.join(os.path.expanduser("~/Videos"), "Gravações", "reunioes")
+
+
+PASTA = _pasta()
+PIDFILE = os.path.join(PASTA, "gravacao.pid")
+ATUAL = os.path.join(PASTA, "gravacao.atual")
+ULTIMA_TELA = os.path.join(CONFIG, "ultima-tela")
+
+
+def telas():
+    # [(nome, rótulo, focada)] — vem do próprio motor
+    r = subprocess.run([SCRIPT, "telas"], capture_output=True, text=True)
+    lista = []
+    for linha in r.stdout.splitlines():
+        nome, rotulo, foco = linha.split("|")
+        lista.append((nome, rotulo, foco == "true"))
+    return lista
+
+CSS = b"""
+.gravar { font-size: 19px; font-weight: bold; padding: 14px 34px;
+          border-radius: 40px; background: #c01c28; color: #fff; }
+.gravar:hover { background: #e01b24; }
+.parar { font-size: 19px; font-weight: bold; padding: 14px 34px;
+         border-radius: 40px; background: #3d3846; color: #fff; }
+.parar:hover { background: #241f31; }
+.timer { font-size: 40px; font-weight: bold; font-family: monospace; color: #e01b24; }
+.dica { font-size: 12px; opacity: 0.65; }
+.caminho { font-size: 13px; font-family: monospace; }
+"""
+
+
+def gravando():
+    try:
+        pid = int(open(PIDFILE).read().strip())
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+class Janela(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Gravar Reunião")
+        self.set_default_size(400, 280)
+        self.set_resizable(False)
+        self.t0 = None
+        self.timer_id = None
+
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            self.get_display(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        self.caixa = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14,
+                             margin_top=26, margin_bottom=26,
+                             margin_start=26, margin_end=26,
+                             halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        # em compositor sem barra de título (Hyprland, Sway…) o fundo todo serve de alça pra arrastar
+        alca = Gtk.WindowHandle()
+        alca.set_child(self.caixa)
+        self.set_child(alca)
+
+        self.status = Gtk.Label(label="")
+        self.timer = Gtk.Label(label="")
+        self.timer.add_css_class("timer")
+        self.caminho = Gtk.Label(label="", wrap=True, max_width_chars=44,
+                                 selectable=True, justify=Gtk.Justification.CENTER)
+        self.caminho.add_css_class("caminho")
+        self.botao = Gtk.Button()
+        self.botao.connect("clicked", self.clicou)
+        self.abrir = Gtk.Button(label="📂 Abrir pasta")
+        self.abrir.connect("clicked", lambda *_: subprocess.Popen(["xdg-open", PASTA]))
+        self.dica = Gtk.Label(label="")
+        self.dica.add_css_class("dica")
+
+        # escolha da tela: lembra a última; na primeira vez, a que está com o foco
+        self.telas = telas()
+        try:
+            ultima = open(ULTIMA_TELA).read().strip()
+        except OSError:
+            ultima = ""
+        nomes = [t[0] for t in self.telas]
+        inicial = nomes.index(ultima) if ultima in nomes else next(
+            (i for i, t in enumerate(self.telas) if t[2]), 0)
+        self.escolha = Gtk.DropDown.new_from_strings([t[1] for t in self.telas])
+        self.escolha.set_selected(inicial)
+        self.linha_tela = Gtk.Box(spacing=10, halign=Gtk.Align.CENTER)
+        self.linha_tela.append(Gtk.Label(label="Tela:"))
+        self.linha_tela.append(self.escolha)
+
+        for w in (self.status, self.timer, self.caminho, self.linha_tela,
+                  self.botao, self.abrir, self.dica):
+            self.caixa.append(w)
+
+        if gravando():
+            # gravação iniciada por fora (terminal) — retoma o cronômetro pelo pidfile
+            self.t0 = os.path.getmtime(PIDFILE)
+            self.tela_gravando()
+        elif os.path.exists(ATUAL):
+            # parada por fora (ex.: indicador da barra): o bruto ainda precisa ser finalizado
+            self.parar()
+        else:
+            self.tela_inicial()
+
+    # --- telas ---
+    def tela_inicial(self):
+        self.status.set_label("Pronto pra gravar a tela + seu mic + o som do PC")
+        self.timer.set_visible(False)
+        self.caminho.set_visible(False)
+        self.abrir.set_visible(False)
+        self.linha_tela.set_visible(True)
+        self.dica.set_label("Fica em " + PASTA.replace(os.path.expanduser("~"), "~"))
+        self._botao("🔴  Gravar", "gravar", "parar")
+
+    def tela_gravando(self):
+        self.status.set_label("Gravando…")
+        self.timer.set_visible(True)
+        self.caminho.set_visible(False)
+        self.abrir.set_visible(False)
+        self.linha_tela.set_visible(False)
+        self.dica.set_label("Pode fechar a janela — a gravação continua.")
+        self._botao("⏹  Finalizar", "parar", "gravar")
+        self.tick()
+        if not self.timer_id:
+            self.timer_id = GLib.timeout_add(500, self.tick)
+
+    def tela_salvo(self, arquivo, duracao):
+        self.status.set_label(f"✅ Salvo!  ({duracao})" if duracao else "✅ Salvo!")
+        self.timer.set_visible(False)
+        self.caminho.set_visible(True)
+        self.caminho.set_label(arquivo.replace(os.path.expanduser("~"), "~"))
+        self.abrir.set_visible(True)
+        self.linha_tela.set_visible(True)
+        self.dica.set_label("Pra virar ata: transcreva o .m4a (veja o README).")
+        self._botao("🔴  Gravar outra", "gravar", "parar")
+
+    def _botao(self, texto, classe, tira):
+        self.botao.set_label(texto)
+        self.botao.remove_css_class(tira)
+        self.botao.add_css_class(classe)
+
+    # --- ações ---
+    def parar(self):
+        # o stop junta o áudio no vídeo e leva uns segundos: roda fora da thread da janela
+        self.botao.set_sensitive(False)
+        if self.timer_id:
+            GLib.source_remove(self.timer_id)
+            self.timer_id = None
+        self.status.set_label("⏳ Salvando… juntando o áudio")
+        self.timer.set_visible(False)
+        self.linha_tela.set_visible(False)
+        self.dica.set_label("Não feche ainda.")
+
+        def trabalho():
+            r = subprocess.run([SCRIPT, "stop"], capture_output=True, text=True)
+            GLib.idle_add(self.parou, r)
+
+        threading.Thread(target=trabalho, daemon=True).start()
+
+    def parou(self, r):
+        arquivo, duracao = "", ""
+        for linha in r.stdout.splitlines():
+            if "Finalizado:" in linha:
+                arquivo = linha.split("Finalizado:")[1].strip()
+            elif "Duração:" in linha:
+                duracao = linha.split("Duração:")[1].strip()
+        if arquivo:
+            self.tela_salvo(arquivo, duracao)
+        else:
+            self.tela_inicial()
+            self.status.set_label("❌ Erro ao salvar")
+            self.caminho.set_visible(True)
+            self.caminho.set_label("\n".join((r.stdout.strip() or r.stderr.strip()).splitlines()[-3:]))
+        self.botao.set_sensitive(True)
+        return False
+
+    def clicou(self, *_):
+        if gravando():
+            self.parar()
+            return
+        self.botao.set_sensitive(False)
+        tela = self.telas[self.escolha.get_selected()][0] if self.telas else ""
+        cmd = [SCRIPT, "start"] + (["--tela", tela] if tela else [])
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if tela:
+            os.makedirs(os.path.dirname(ULTIMA_TELA), exist_ok=True)
+            open(ULTIMA_TELA, "w").write(tela)
+        if gravando():
+            self.t0 = time.time()
+            self.tela_gravando()
+        else:
+            self.status.set_label("❌ Erro ao iniciar")
+            self.caminho.set_visible(True)
+            erro = (r.stdout.strip() or r.stderr.strip()).splitlines()
+            self.caminho.set_label("\n".join(erro[-3:]))
+        self.botao.set_sensitive(True)
+
+    def tick(self):
+        if not gravando():
+            return False
+        s = int(time.time() - self.t0)
+        self.timer.set_label(f"{s // 60:02d}:{s % 60:02d}")
+        return True
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="io.github.Dozsantoz.GravarReuniao")
+
+    def do_activate(self):
+        win = self.props.active_window or Janela(self)
+        win.present()
+
+
+App().run()
