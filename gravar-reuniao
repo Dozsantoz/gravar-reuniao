@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# gravar-reuniao — grava reunião: TELA + microfone + som do PC num mp4 só (e tira um m4a pra transcrever).
+# Uso: gravar-reuniao start [--tela NOME] [--so-audio] | stop | status | toggle | telas | config
+#
+# Configuração (opcional) em ~/.config/gravar-reuniao/config ou por variável de ambiente:
+#   GRAVAR_DIR            pasta das gravações (padrão: $XDG_VIDEOS_DIR/Gravações/reunioes)
+#   GRAVAR_FPS            quadros por segundo (padrão: 30)
+#   GRAVAR_VAAPI          render node da GPU pro wf-recorder (padrão: detecta Intel/AMD sozinho)
+#   GRAVAR_PULAR_SINKS    saídas de som a ignorar, separadas por espaço (padrão: easyeffects_sink)
+#   GRAVAR_LIMITE         teto do limitador de áudio, 0–1 (padrão: 0.9)
+
+set -u
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/gravar-reuniao/config"
+# shellcheck source=/dev/null
+[ -f "$CONF" ] && . "$CONF"
+# shellcheck source=/dev/null
+[ -f "${XDG_CONFIG_HOME:-$HOME/.config}/user-dirs.dirs" ] && . "${XDG_CONFIG_HOME:-$HOME/.config}/user-dirs.dirs"
+
+DIR="${GRAVAR_DIR:-${XDG_VIDEOS_DIR:-$HOME/Videos}/Gravações/reunioes}"
+FPS="${GRAVAR_FPS:-30}"
+PULAR="${GRAVAR_PULAR_SINKS:-easyeffects_sink}"
+LIMITE="${GRAVAR_LIMITE:-0.9}"
+PIDFILE="$DIR/gravacao.pid"   # um PID por linha; o primeiro é o principal
+ATUAL="$DIR/gravacao.atual"   # linha única: "<modo> <base dos arquivos brutos>" da gravação em andamento
+LOG="$DIR/gravacao.log"
+mkdir -p "$DIR"
+
+# Render node da GPU que faz o encode no wf-recorder. Tem que ser o caminho REAL (/dev/dri/renderD129):
+# pelo link de /dev/dri/by-path o wf-recorder não reconhece a placa, desliga o DMA-BUF e quebra no hwupload.
+# Em notebook híbrido a dGPU NVIDIA costuma estar dormindo: preferimos Intel (0x8086) e depois AMD (0x1002).
+vaapi() {
+  if [ -n "${GRAVAR_VAAPI:-}" ]; then readlink -f "$GRAVAR_VAAPI"; return; fi
+  local v r
+  for v in 0x8086 0x1002; do
+    for r in /sys/class/drm/renderD*; do
+      [ "$(cat "$r/device/vendor" 2>/dev/null)" = "$v" ] && { echo "/dev/dri/${r##*/}"; return; }
+    done
+  done
+  ls /dev/dri/renderD* 2>/dev/null | head -1
+}
+
+vivo() { [ -f "$PIDFILE" ] && kill -0 "$(head -1 "$PIDFILE")" 2>/dev/null; }
+
+# avisa a barra do Omarchy (se existir) pra mostrar/apagar o indicador de gravação
+barra() { command -v omarchy-shell >/dev/null && omarchy-shell -q omarchy.indicators refresh 2>/dev/null; }
+
+# o "monitor" de cada saída de som real: é assim que se grava o que os OUTROS falam na chamada.
+# Efeitos (EasyEffects etc.) criam um sink virtual que repete o som: pular senão o áudio sai em dobro.
+saidas() {
+  local nome
+  while read -r _ nome _; do
+    case " $PULAR " in *" $nome "*) continue ;; esac
+    echo "${nome}.monitor"
+  done < <(pactl list short sinks)
+}
+
+hyprland() { [ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ] && command -v hyprctl >/dev/null; }
+
+# tela com o foco. Fora do Hyprland quem escolhe é o portal (o próprio sistema abre o seletor de tela).
+tela_focada() {
+  if hyprland; then hyprctl monitors -j 2>/dev/null | jq -r '.[] | select(.focused) | .name'
+  else echo portal; fi
+}
+
+# O gpu-screen-recorder só alcança telas ligadas direto na placa (KMS) ou o portal. Monitor por
+# adaptador USB (DisplayLink/evdi e afins) não aparece no KMS, e pelo portal o compositor entrega a
+# imagem dele em memória comum (shm), que o gsr recusa ("failed to provide dmabuf"). Essas telas vão
+# pelo wf-recorder.
+kms() {
+  [ "$1" = portal ] && return 0
+  gpu-screen-recorder --list-capture-options 2>/dev/null | cut -d'|' -f1 | grep -qx "$1"
+}
+
+# áudio pelo ffmpeg: microfone + todas as saídas, mixados com limitador (voz perto do mic estoura 0 dB sem ele)
+gravar_audio() {
+  local out="$1" mic s
+  local -a inputs saidas_lista
+  mic=$(pactl get-default-source)
+  mapfile -t saidas_lista < <(saidas)
+  inputs=(-f pulse -i "$mic")
+  for s in "${saidas_lista[@]}"; do inputs+=(-f pulse -i "$s"); done
+  # nohup, NÃO setsid: "setsid ffmpeg &" forka de novo e o $! guardado deixa de ser o PID do ffmpeg
+  nohup ffmpeg -hide_banner -nostdin -n "${inputs[@]}" \
+    -filter_complex "amix=inputs=$((${#saidas_lista[@]}+1)):duration=longest:normalize=0,alimiter=limit=$LIMITE" \
+    -ac 2 -c:a aac -b:a 160k "$out" \
+    </dev/null >>"$LOG" 2>&1 &
+  echo $! >> "$PIDFILE"
+  DESC_AUDIO="mic: $mic + ${#saidas_lista[@]} saída(s) de som"
+}
+
+# junta os brutos no mp4 final + m4a; o vídeo é sempre copiado (sem recodificar)
+finalizar() {
+  local modo="$1" base="$2" final n i entradas=""
+  final="$DIR/${base##*/.bruto-}.mp4"
+  if [ "$modo" = "tela" ]; then
+    # 1 arquivo do gsr com N trilhas (mic, saídas): mistura numa só, com limitador
+    n=$(ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$base.mp4" | wc -l)
+    for i in $(seq 0 $((n-1))); do entradas+="[0:a:$i]"; done
+    ffmpeg -hide_banner -nostdin -y -v error -i "$base.mp4" \
+      -filter_complex "${entradas}amix=inputs=${n}:duration=longest:normalize=0,alimiter=limit=$LIMITE[a]" \
+      -map 0:v -map "[a]" -c:v copy -c:a aac -b:a 160k -movflags +faststart "$final" >>"$LOG" 2>&1
+  else
+    # wf: vídeo do wf-recorder + m4a já mixado do ffmpeg. O wf-recorder leva até ~1 s pro 1º quadro,
+    # enquanto o áudio já está gravando. Como os dois PARAM juntos, alinha pelo FIM: corta do começo do
+    # áudio a diferença de duração (senão a voz sai adiantada em relação à imagem).
+    local dv da off
+    dv=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$base.mp4")
+    da=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$base.m4a")
+    off=$(awk -v a="$da" -v v="$dv" 'BEGIN { d = a - v; printf "%.3f", (d > 0 ? d : 0) }')
+    echo "alinhamento: vídeo ${dv}s, áudio ${da}s → corta ${off}s do começo do áudio" >>"$LOG"
+    ffmpeg -hide_banner -nostdin -y -v error -i "$base.mp4" -ss "$off" -i "$base.m4a" \
+      -map 0:v -map 1:a -c:v copy -c:a aac -b:a 160k -shortest -movflags +faststart "$final" >>"$LOG" 2>&1
+  fi || { echo "ERRO ao juntar o áudio — os brutos ficaram em $base.* (veja $LOG)"; return 1; }
+  ffmpeg -hide_banner -nostdin -y -v error -i "$final" -vn -c:a copy "${final%.mp4}.m4a" >>"$LOG" 2>&1
+  rm -f "$base.mp4" "$base.m4a"
+  echo "$final"
+}
+
+case "${1:-status}" in
+  start)
+    if vivo; then
+      echo "Já tem gravação rodando (PID $(head -1 "$PIDFILE")). Use: gravar-reuniao stop"
+      exit 1
+    fi
+    shift
+    TELA="" SO_AUDIO=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --tela) TELA="${2:-}"; shift ;;
+        --so-audio) SO_AUDIO=1 ;;
+      esac
+      shift
+    done
+    # nome com SEGUNDOS: com minuto só, duas gravações no mesmo minuto colidiam e o ffmpeg travava
+    # perguntando "Overwrite? [y/N]" (por isso também -nostdin -n em todo ffmpeg)
+    BASE="reuniao-$(date +%Y%m%d-%H%M%S)"
+    : >"$LOG"
+    rm -f "$PIDFILE"
+    if [ -n "$SO_AUDIO" ]; then
+      OUT="$DIR/$BASE.m4a"
+      gravar_audio "$OUT"
+      echo "audio $DIR/$BASE" > "$ATUAL"
+      DESC="só áudio — $DESC_AUDIO"
+    else
+      [ -n "$TELA" ] || TELA=$(tela_focada)
+      BRUTO="$DIR/.bruto-$BASE"
+      OUT="$BRUTO.mp4"
+      if kms "$TELA"; then
+        # trilha 1 = mic, trilha 2 = todas as saídas juntas (o gsr mescla o que vem separado por "|")
+        mapfile -t SAIDAS < <(saidas)
+        AUD=(-a "$(pactl get-default-source)")
+        [ ${#SAIDAS[@]} -gt 0 ] && AUD+=(-a "$(IFS='|'; echo "${SAIDAS[*]}")")
+        nohup gpu-screen-recorder -w "$TELA" -f "$FPS" -fm cfr -k h264 -q high \
+          -fallback-cpu-encoding yes -ac aac "${AUD[@]}" -c mp4 -o "$OUT" \
+          </dev/null >>"$LOG" 2>&1 &
+        echo $! > "$PIDFILE"
+        echo "tela $BRUTO" > "$ATUAL"
+        DESC="tela $TELA + mic + ${#SAIDAS[@]} saída(s) de som"
+      else
+        command -v wf-recorder >/dev/null || { echo "ERRO: a tela $TELA precisa do wf-recorder"; exit 1; }
+        # vídeo e áudio em processos separados, disparados juntos; o stop junta os dois
+        nohup wf-recorder -y -o "$TELA" -r "$FPS" -c h264_vaapi -d "$(vaapi)" -f "$OUT" \
+          </dev/null >>"$LOG" 2>&1 &
+        echo $! > "$PIDFILE"
+        gravar_audio "$BRUTO.m4a"
+        echo "wf $BRUTO" > "$ATUAL"
+        DESC="tela $TELA + $DESC_AUDIO"
+      fi
+    fi
+    for _ in $(seq 1 10); do { [ -s "$OUT" ] || ! vivo; } && break; sleep 0.5; done
+    sleep 1
+    if vivo; then
+      barra
+      echo "🔴 Gravando: $DIR/$BASE ($DESC)"
+    else
+      echo "ERRO ao iniciar — veja $LOG"
+      tail -5 "$LOG"
+      while read -r p; do kill -INT "$p" 2>/dev/null; done < "$PIDFILE"
+      rm -f "$PIDFILE" "$ATUAL"
+      exit 1
+    fi
+    ;;
+  stop)
+    # a gravação pode ter sido parada por fora (ex.: indicador da barra que mata o gpu-screen-recorder):
+    # aí o processo já morreu, mas o bruto ficou e ainda precisa ser finalizado
+    if ! vivo && [ ! -f "$ATUAL" ]; then echo "Nenhuma gravação rodando."; rm -f "$PIDFILE"; exit 1; fi
+    if [ -f "$PIDFILE" ]; then
+      while read -r p; do kill -INT "$p" 2>/dev/null; done < "$PIDFILE"
+      for _ in $(seq 1 30); do
+        algum=""; while read -r p; do kill -0 "$p" 2>/dev/null && algum=1; done < "$PIDFILE"
+        [ -z "$algum" ] && break; sleep 0.5
+      done
+      while read -r p; do kill -TERM "$p" 2>/dev/null; done < "$PIDFILE"
+    fi
+    rm -f "$PIDFILE"
+    barra
+    read -r MODO ARQ < "$ATUAL"
+    rm -f "$ATUAL"
+    if [ "$MODO" = "audio" ]; then
+      ULT="$ARQ.m4a"
+    else
+      [ -f "$ARQ.mp4" ] || { echo "ERRO: o arquivo bruto sumiu ($ARQ.mp4)"; exit 1; }
+      echo "⏳ Juntando o áudio…"
+      ULT=$(finalizar "$MODO" "$ARQ") || { echo "$ULT"; exit 1; }
+    fi
+    echo "⏹️  Finalizado: $ULT"
+    ffprobe -hide_banner -v error -show_entries format=duration -of default=nw=1:nk=1 "$ULT" \
+      | awk '{printf "Duração: %dmin%02ds\n", $1/60, $1%60}'
+    ;;
+  status)
+    if vivo; then
+      read -r MODO ARQ < "$ATUAL"
+      echo "🔴 Gravando $MODO (PID $(head -1 "$PIDFILE")): $ARQ.* ($(du -ch "$ARQ".* 2>/dev/null | tail -1 | cut -f1))"
+    else
+      echo "Parado. Última gravação:"
+      ls -t "$DIR"/reuniao-*.mp4 "$DIR"/reuniao-*.m4a 2>/dev/null | head -1
+    fi
+    ;;
+  toggle)
+    # modo botão (atalho de teclado): responde por notificação e grava a tela com o foco
+    if vivo; then
+      notify-send -a "Gravar Reunião" -i media-playback-stop "Salvando a gravação…" "Juntando o áudio."
+      MSG=$("$0" stop 2>/dev/null)
+      notify-send -a "Gravar Reunião" -i media-playback-stop "Gravação finalizada" \
+        "$(echo "$MSG" | grep -v '⏳' | tr '\n' ' ')"
+    else
+      if MSG=$("$0" start 2>/dev/null); then
+        notify-send -a "Gravar Reunião" -i media-record "🔴 Gravando" \
+          "Tela + mic + som do PC. Aperte de novo pra parar."
+      else
+        notify-send -u critical -a "Gravar Reunião" -i dialog-error "ERRO ao gravar" "$MSG"
+      fi
+    fi
+    ;;
+  telas)
+    # pro app: NOME|rótulo|focada
+    if hyprland; then
+      hyprctl monitors -j | jq -r '.[] | "\(.name)|\(if (.name|startswith("eDP")) then "Notebook" else .model end) (\(.width)x\(.height))|\(.focused)"'
+    else
+      echo "portal|Escolher na hora (portal do sistema)|true"
+    fi
+    ;;
+  config)
+    echo "pasta:   $DIR"
+    echo "fps:     $FPS"
+    echo "vaapi:   $(vaapi)"
+    echo "ignora:  $PULAR"
+    echo "mic:     $(pactl get-default-source 2>/dev/null || echo '?')"
+    echo "saídas:  $(saidas | tr '\n' ' ')"
+    ;;
+  -h|--help|help)
+    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+  *)
+    echo "Uso: gravar-reuniao start [--tela NOME] [--so-audio] | stop | status | toggle | telas | config"; exit 1 ;;
+esac
